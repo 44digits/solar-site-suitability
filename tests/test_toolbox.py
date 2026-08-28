@@ -16,12 +16,14 @@ class FakeParameter:
     """Minimal ArcPy parameter replacement for toolbox metadata tests."""
 
     def __init__(self, **properties: object) -> None:
+        """Initialize a parameter with the supplied ArcPy-style properties."""
         self.__dict__.update(properties)
         self.value = None
         self.filter = types.SimpleNamespace(type=None, list=None)
         self.error_message = None
 
     def setErrorMessage(self, message: str) -> None:
+        """Store a validation error message for test assertions."""
         self.error_message = message
 
 
