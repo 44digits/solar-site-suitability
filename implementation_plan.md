@@ -79,6 +79,8 @@ $$\text{Suitability} = \text{ExclusionMask} \times \frac{\sum_i W_i \times S_i}{
 | **Protected lands** | PAD-US | Hard exclusion | Optional `Buffer`, then `FeatureToRaster`, then 0/1 |
 | **Wetlands** | NWI | Hard exclusion | Optional `Buffer`, then `FeatureToRaster`, then 0/1 |
 
+The *Method* column names the ArcPy tools used by the ArcGIS backend. The model itself is platform-neutral (see section 4).
+
 The terrain factor score is the mean of the slope score and the aspect score. Their relative split is a constant in `config.py` and can be tuned later.
 
 ### 2.4 Outputs
@@ -132,51 +134,81 @@ Parameters are grouped with `parameter.category` into *Study Area*, *Input Data*
 
 Parameters are looked up **by name** (a `{p.name: p for p in parameters}` helper), not by index, so reordering them never breaks validation.
 
+The rules themselves live in `core/validation.py` as pure functions. They take plain values and return `(parameter name, message)` pairs. `updateMessages` passes in the current values and attaches the returned messages with `setErrorMessage` or `setWarningMessage`. Another platform's UI can reuse the same rules.
+
 ---
 
 ## 4. Code architecture
 
-ArcGIS adds the `.pyt` file's folder to `sys.path`, so a package placed beside the toolbox can be imported directly. The `.pyt` file stays a thin GUI layer; all logic lives in a package that can be tested on its own.
+### Coding style: portable, modular layers
+
+All functions live in separate, well-organized modules, each with one responsibility. ArcGIS Pro code is kept apart from the logic, so the tool can easily be moved to another platform (for example QGIS, a command line, or a cloud job). The code is split into three layers:
+
+| Layer | Contains | May import arcpy? |
+|---|---|---|
+| **Core** (`solar_suitability/core`, `acquisition`, `analysis`) | Parameter and result types, validation rules, study-area math, data downloads (`requests`), scoring rules, pipeline orchestration | **No** |
+| **GIS backend** (`solar_suitability/backends/arcgis/`) | Every raster and vector operation (project, clip, mosaic, slope, distance, map algebra, polygon conversion), implementing one `GeoBackend` interface | Yes, this is the only place |
+| **Platform adapter** (`SolarSiteSelection.pyt`, later `cli.py` or a QGIS plugin) | UI parameters, mapping them to and from the core types, messages and progress, adding outputs to the map | Yes, for its own platform only |
+
+Rules:
+- **The `.pyt` file holds no analysis logic.** It defines parameters, calls `core.validation` for messages, builds a `ToolParameters` object, and calls `pipeline.run(params, backend, reporter)`.
+- **Core modules never import `arcpy`.** They talk to GIS operations only through `GeoBackend` (a `typing.Protocol`), and to the UI only through a `Reporter` protocol (`info`, `warning`, `error`, `progress`).
+- **Data passes between layers as plain values:** dataset paths, `BBox` and `CRS` dataclasses, and numbers, never `arcpy` objects.
+- **Porting** means writing a new backend (for example GDAL/rasterio + GeoPandas under `backends/open_source/`) and a new adapter. Core code and its tests don't change.
+- **One concern per module,** with small functions, type hints and docstrings throughout.
+
+ArcGIS adds the `.pyt` file's folder to `sys.path`, so the package placed beside the toolbox can be imported directly.
 
 ```
 solar-site-suitability/
-├── SolarSiteSelection.pyt        # GUI: parameters, validation, execute() → pipeline.run()
+├── SolarSiteSelection.pyt            # ArcGIS Pro adapter ONLY: parameters, messages, glue
 ├── solar_suitability/
 │   ├── __init__.py
-│   ├── config.py                 # target SR, endpoints, scoring constants, cache/log dirs
-│   ├── study_area.py             # StudyArea: polygon + extents in Albers and WGS84
-│   ├── data_sources/
-│   │   ├── __init__.py
-│   │   ├── base.py               # DataSource (abstract) – moved from data_source.py
-│   │   ├── dem.py                # DEMDataSource – TNM API, download, mosaic
-│   │   ├── irradiance.py         # IrradianceDataSource – NREL GHI raster
-│   │   ├── feature_service.py    # FeatureServiceDataSource – ArcGIS REST extent query
-│   │   ├── transmission.py       # HIFLD transmission lines
-│   │   ├── protected_lands.py    # PAD-US
-│   │   └── wetlands.py           # NWI
-│   ├── preprocessing.py          # analysis environment, project, clip, resample
-│   ├── exclusions.py             # build_exclusion_mask()
-│   ├── scoring.py                # score_* functions, weighted_overlay()
-│   ├── sites.py                  # extract_sites(), rank_sites(), join_parcels()
-│   ├── pipeline.py               # run(): orchestration, logging, cleanup
-│   └── reporting.py              # phase 5: layout PDF, AGOL publishing
+│   ├── core/                         # platform-neutral, no arcpy
+│   │   ├── config.py                 # target CRS, endpoints, defaults, scoring constants, dirs
+│   │   ├── types.py                  # BBox, CRS, ToolParameters, Weights, SiteResult dataclasses
+│   │   ├── validation.py             # pure validation rules → list of (param name, message)
+│   │   ├── study_area.py             # StudyArea value object, bbox reprojection helpers
+│   │   ├── interfaces.py             # GeoBackend and Reporter protocols
+│   │   └── logging_setup.py          # file logging + Reporter bridge
+│   ├── acquisition/                  # downloads, no arcpy
+│   │   ├── http.py                   # session, retries, streamed download, cache
+│   │   ├── tnm.py                    # TNM products query, paging, tile selection
+│   │   ├── feature_service.py        # ArcGIS REST extent query + paging → GeoJSON/Esri JSON files
+│   │   └── sources.py                # DataSource classes (DEM, irradiance, transmission, PAD-US, NWI)
+│   ├── analysis/                     # model logic expressed via GeoBackend, no arcpy
+│   │   ├── preprocessing.py          # project, clip, resample sequence
+│   │   ├── exclusions.py             # build_exclusion_mask()
+│   │   ├── scoring.py                # score_* functions, weighted_overlay()
+│   │   └── sites.py                  # extract_sites(), rank_sites(), join_parcels()
+│   ├── pipeline.py                   # run(params, backend, reporter)
+│   ├── reporting/                    # phase 5
+│   │   └── summary.py                # platform-neutral report data; layout export lives in backend
+│   └── backends/
+│       └── arcgis/                   # the ONLY arcpy code outside the .pyt
+│           ├── backend.py            # ArcGISBackend(GeoBackend)
+│           ├── raster_ops.py         # project/clip/mosaic/slope/aspect/rescale/map algebra
+│           ├── vector_ops.py         # import JSON, buffer, clip, dissolve, spatial join
+│           ├── study_area.py         # study area from a layer or the current map extent
+│           └── layout.py             # phase 5: PDF layout export, publishing
 ├── tests/
-│   ├── conftest.py               # shared arcpy stub + module loaders
-│   ├── unit/
-│   ├── integration/              # @pytest.mark.arcgis
-│   └── fixtures/                 # sample TNM JSON, tiny rasters
-├── downloads/                    # cache (git-ignored)
-└── logs/                         # run logs (git-ignored)
+│   ├── conftest.py                   # FakeBackend, FakeReporter, .pyt loader + arcpy stub
+│   ├── unit/                         # core, acquisition, analysis with FakeBackend (no arcpy)
+│   ├── integration/                  # @pytest.mark.arcgis: ArcGISBackend + real arcpy
+│   └── fixtures/                     # sample TNM JSON, tiny rasters
+├── downloads/                        # cache (git-ignored)
+└── logs/                             # run logs (git-ignored)
 ```
 
 ### 4.1 Reuse and migration
 
 | Existing | Becomes |
 |---|---|
-| `data_source.py` → `DataSource`, `DEMDataSource` | `solar_suitability/data_sources/base.py` and `dem.py` |
-| `_old/usgs.py` → `PRODUCTS_URL`, `query_elevation_products()` | Generalized into `dem.py` (bbox from `StudyArea`, paging, dataset filter) |
+| `data_source.py` → `DataSource`, `DEMDataSource` | `solar_suitability/acquisition/sources.py`; arcpy clip/delete code moves to `backends/arcgis/` |
+| `_old/usgs.py` → `PRODUCTS_URL`, `query_elevation_products()` | `acquisition/tnm.py` (bbox from `StudyArea`, paging, dataset filter); `PRODUCTS_URL` → `core/config.py` |
 | `_old/usgs.py` → `SAN_DIEGO_BBOX` | Test fixture for integration tests |
-| `_old/usgs.py` → `set_map_extent()` | Dropped; `StudyArea.from_map_extent()` replaces it |
+| `_old/usgs.py` → `set_map_extent()` | Dropped; `backends/arcgis/study_area.py` builds the study area from the current map extent instead |
+| Weight check in `SolarSiteSelection.pyt` `updateMessages` | Rule moves to `core/validation.py`; the `.pyt` only shows its messages |
 | `_old/san_diego_bbox.geojson` | `tests/fixtures/` study-area polygon |
 | `tests/test_toolbox.py` `FakeParameter` and `.pyt` loader fixture | Moved to `tests/conftest.py` and reused |
 | `tests/test_data_source.py` arcpy stub | Moved to `tests/conftest.py` and extended |
@@ -185,19 +217,35 @@ solar-site-suitability/
 ### 4.2 Key types
 
 ```python
+# core/types.py — plain values, no arcpy
+@dataclass(frozen=True)
+class BBox:
+    xmin: float; ymin: float; xmax: float; ymax: float
+    crs: CRS                                  # e.g. CRS(epsg=4326) or CRS(esri=102003)
+
 @dataclass(frozen=True)
 class StudyArea:
-    polygon: arcpy.Polygon            # in target SR (Albers)
-    extent: arcpy.Extent              # Albers, for env.extent
-    wgs84_bbox: tuple[float, float, float, float]   # xmin, ymin, xmax, ymax for REST APIs
+    boundary_path: str                        # polygon dataset in the target CRS (written by the backend)
+    bbox: BBox                                # target CRS (Albers), for extent settings
+    wgs84_bbox: BBox                          # for REST APIs
 
-    @classmethod
-    def from_layer(cls, layer, target_sr) -> "StudyArea": ...
-    @classmethod
-    def from_map_extent(cls, target_sr) -> "StudyArea": ...   # ArcGISProject("CURRENT").activeView.camera.getExtent()
+# core/interfaces.py
+class GeoBackend(Protocol):
+    def project_raster(self, src: str, crs: CRS, cell_size: float, out: str) -> str: ...
+    def clip_raster(self, src: str, boundary: str, out: str) -> str: ...
+    def mosaic(self, tiles: list[str], out: str) -> str: ...
+    def slope_percent(self, dem: str, out: str) -> str: ...
+    def euclidean_distance(self, features: str, out: str) -> str: ...
+    # … one method per GIS operation the analysis needs
+
+class Reporter(Protocol):
+    def info(self, msg: str) -> None: ...
+    def warning(self, msg: str) -> None: ...
+    def error(self, msg: str) -> None: ...
+    def progress(self, step: int, total: int, label: str) -> None: ...
 ```
 
-`from_layer` dissolves every feature (or the current selection) into one polygon. Each extent is projected with `Geometry.projectAs()`.
+The ArcGIS adapter builds the `StudyArea` with `backends/arcgis/study_area.py`. From a polygon layer, it dissolves the features (or the current selection) and projects them. From the current map extent, it reads `ArcGISProject("CURRENT").activeView.camera.getExtent()`. Either way, the core receives only plain values.
 
 ---
 
@@ -206,24 +254,25 @@ class StudyArea:
 ### 5.1 `DataSource` base class (revised)
 
 ```python
+# acquisition/sources.py — no arcpy
 class DataSource(ABC):
-    def __init__(self, name: str, study_area: StudyArea, workspace: str,
+    def __init__(self, name: str, study_area: StudyArea, backend: GeoBackend,
                  cache_dir: Path, layer: str | None = None) -> None: ...
 
     def prepare(self) -> str:
         """Template method: use the supplied layer or fetch(); then project(); then clip()."""
 
     @abstractmethod
-    def fetch(self) -> bool: ...      # download into cache, set self.data
+    def fetch(self) -> list[Path]: ...  # download raw files into the cache (requests only)
 
-    def project(self) -> None: ...    # to ESRI:102003 (ProjectRaster / Project)
-    def clip(self) -> None: ...       # to study_area.polygon
-    def delete(self) -> None: ...     # existing behaviour kept
+    def project(self) -> None: ...      # self.backend.project_raster / project_features
+    def clip(self) -> None: ...         # self.backend.clip_raster / clip_features
+    def delete(self) -> None: ...       # self.backend.delete
 ```
 
 Changes from the current class:
 - The constructor takes a `StudyArea` instead of four raw coordinates. This fixes a current bug: `clip()` builds its clip polygon from latitude/longitude numbers but labels it with the dataset's own coordinate system, so clipping goes wrong once data is projected.
-- Raster clip uses `arcpy.management.Clip(in, "#", out, study_area.polygon, clipping_geometry="ClippingGeometry")`. Vector clip uses `arcpy.analysis.Clip`.
+- All GIS work goes through `backend`. In the ArcGIS backend, raster clip uses `arcpy.management.Clip(..., clipping_geometry="ClippingGeometry")` and vector clip uses `arcpy.analysis.Clip`. `fetch()` only downloads files, so the class has no arcpy dependency.
 - `fetch()` becomes abstract, so the base class can't be instantiated by mistake.
 - Downloads are cached under `downloads/<source>/` and reused when present.
 
@@ -237,6 +286,8 @@ Changes from the current class:
    - Timeout of 30 s, and `response.raise_for_status()`
 2. **Select:** one item per 1° × 1° tile; keep the newest by `publicationDate` and drop duplicates.
 3. **Download:** stream each `downloadURL` with `requests` into `downloads/dem/<tile>.tif`. Use `.part` temp files with an atomic rename, retry 3× with backoff, and skip tiles already cached.
+Steps 1–3 are plain Python in `acquisition/tnm.py` and `acquisition/http.py`. Steps 4–7 are `GeoBackend` calls; the ArcPy tools named are the ArcGIS backend's implementation.
+
 4. **Mosaic:** `arcpy.management.MosaicToNewRaster` (32-bit float, 1 band, mosaic method `MEAN`) into the scratch geodatabase.
 5. **Project:** `arcpy.management.ProjectRaster` to ESRI:102003 at `cell_size`, using bilinear resampling.
 6. **Clip** to the study area. The result becomes the **snap raster** for every later step.
@@ -251,7 +302,7 @@ Changes from the current class:
 | PAD-US | `ProtectedLandsDataSource(FeatureServiceDataSource)` | Extent query of the PAD-US 4.1 Fee layer with `where="GAP_Sts IN ('1','2')"` (optionally `'3'`) |
 | NWI wetlands | `WetlandsDataSource(FeatureServiceDataSource)` | Extent query of the USFWS Wetlands layer (optionally excluding `WETLAND_TYPE` values such as `Riverine`) |
 
-`FeatureServiceDataSource` sends the WGS84 envelope as `geometry` with `geometryType=esriGeometryEnvelope`, `inSR=4326` and `spatialRel=esriSpatialRelIntersects`. It pages with `resultOffset`/`resultRecordCount` when the layer's `advancedQueryCapabilities.supportsPagination` is true. Otherwise it fetches `returnIdsOnly` and then requests features in `maxRecordCount`-sized `objectIds` batches. Features are written with `arcpy.conversion.JSONToFeatures`.
+`FeatureServiceDataSource` sends the WGS84 envelope as `geometry` with `geometryType=esriGeometryEnvelope`, `inSR=4326` and `spatialRel=esriSpatialRelIntersects`. It pages with `resultOffset`/`resultRecordCount` when the layer's `advancedQueryCapabilities.supportsPagination` is true. Otherwise it fetches `returnIdsOnly` and then requests features in `maxRecordCount`-sized `objectIds` batches. Pages are saved as Esri JSON files in the cache, with no arcpy needed. The backend then imports them; in the ArcGIS backend this uses `arcpy.conversion.JSONToFeatures`.
 
 ### 5.4 Verified endpoints (tested 2026-12-14, San Diego bbox `-117.35, 32.55, -116.90, 33.15`)
 
@@ -278,7 +329,11 @@ Rejected candidates:
 
 ## 6. Processing details
 
-### 6.1 Analysis environment (`preprocessing.configure_environment`)
+The analysis modules (`analysis/*.py`) describe *what* to compute and call `GeoBackend` methods. The ArcPy tool names below say *how* `ArcGISBackend` (`backends/arcgis/`) carries out each step. Another backend would map the same methods to GDAL, rasterio or GeoPandas.
+
+### 6.1 Analysis environment (`ArcGISBackend.analysis_environment()`)
+
+The core asks for an environment through `backend.analysis_environment(crs, cell_size, snap_raster, bbox, boundary)`, a context manager. The ArcGIS backend implements it as:
 
 ```python
 arcpy.env.outputCoordinateSystem = arcpy.SpatialReference(102003)
@@ -303,7 +358,7 @@ wetland_ok   = mask_outside(buffer(wetlands, exclusion_buffer))
 exclusion_mask = slope_ok * setback_ok * protected_ok * wetland_ok
 ```
 
-`mask_outside` runs `FeatureToRaster` with a constant field, followed by `Con(IsNull(r), 1, 0)`. NoData outside the features therefore becomes "allowed".
+Each call above is a `GeoBackend` method (`backend.threshold`, `backend.buffer`, `backend.mask_outside`, `backend.multiply`). In the ArcGIS backend, `mask_outside` runs `FeatureToRaster` with a constant field, followed by `Con(IsNull(r), 1, 0)`. NoData outside the features therefore becomes "allowed".
 
 ### 6.3 Scoring (`scoring.py`)
 
@@ -329,25 +384,34 @@ exclusion_mask = slope_ok * setback_ok * protected_ok * wetland_ok
 ### 6.5 Orchestration (`pipeline.run`)
 
 ```python
-def run(params: ToolParameters, messenger) -> str:
-    study_area = build_study_area(params)
-    with analysis_environment(study_area, params.cell_size):
-        sources = build_sources(params, study_area)     # DEM first (snap raster)
+# pipeline.py — no arcpy
+def run(params: ToolParameters, backend: GeoBackend, reporter: Reporter) -> str:
+    study_area = params.study_area                       # built by the platform adapter
+    sources = build_sources(params, study_area, backend)  # DEM first (snap raster)
+    dem = sources[0].prepare()
+    with backend.analysis_environment(TARGET_CRS, params.cell_size, dem,
+                                      study_area.bbox, study_area.boundary_path):
         prepared = {s.name: s.prepare() for s in sources}
-        mask = build_exclusion_mask(prepared, params)
-        scores = build_scores(prepared, params)
-        suitability = weighted_overlay(mask, scores, params.weights)
-        sites = extract_sites(suitability, params)
-        return finalize_outputs(sites, params)
+        mask = build_exclusion_mask(prepared, params, backend)
+        scores = build_scores(prepared, params, backend)
+        suitability = weighted_overlay(mask, scores, params.weights, backend)
+        sites = extract_sites(suitability, params, backend)
+        return finalize_outputs(sites, params, backend, reporter)
 ```
 
-`ToolParameters` is a dataclass built from the ArcGIS parameter list in `execute()`. The pipeline never touches ArcGIS parameter objects directly, which keeps it testable.
+The ArcGIS adapter (`SolarSiteSelection.pyt`) does four things in `execute()`:
+1. Converts the ArcGIS parameter list into `ToolParameters`.
+2. Builds the `StudyArea` with `backends/arcgis/study_area.py`.
+3. Creates an `ArcGISBackend` and a `Reporter` that forwards to `arcpy.AddMessage`.
+4. Calls `run()`, then adds the result to the map.
+
+Neither the pipeline nor the analysis modules touch ArcGIS objects, so they are tested in plain pytest with a `FakeBackend` that records the calls.
 
 ---
 
 ## 7. Error handling, logging and performance
 
-- **Logging:** the standard `logging` module writes to `logs/run_<timestamp>.log`. A custom handler forwards records to `arcpy.AddMessage`, `AddWarning` and `AddError`, so messages appear in the geoprocessing pane. Each step logs its parameters, timing and output.
+- **Logging:** the standard `logging` module writes to `logs/run_<timestamp>.log`. A handler forwards records to the platform's `Reporter`. In ArcGIS Pro, that reporter calls `arcpy.AddMessage`, `AddWarning` and `AddError`, so messages appear in the geoprocessing pane. Each step logs its parameters, timing and output.
 - **Errors:**
   - Network failures raise `DataAcquisitionError`, naming the source and suggesting the user supply a map layer instead.
   - `arcpy.ExecuteError` messages are surfaced in full.
@@ -367,7 +431,7 @@ def run(params: ToolParameters, messenger) -> str:
 
 | Level | Scope | How |
 |---|---|---|
-| **Unit** | Parameters and validation, `StudyArea` math, TNM query building/paging/tile selection, `DataSource.prepare()` flow, scoring expressions, ranking logic | Run in plain pytest with an arcpy stub (the existing `FakeParameter` and stub-module pattern, moved to `conftest.py`). `requests.get` is mocked with `monkeypatch` and fixtures in `tests/fixtures/*.json` |
+| **Unit** | Parameters and validation, `StudyArea` math, TNM query building/paging/tile selection, `DataSource.prepare()` flow, scoring expressions, ranking logic | Run in plain pytest with no arcpy at all. Core, acquisition and analysis tests use `FakeBackend` and `FakeReporter`. Only the `.pyt` adapter tests keep the arcpy stub (the existing `FakeParameter` pattern, moved to `conftest.py`). `requests.get` is mocked with `monkeypatch` and fixtures in `tests/fixtures/*.json` |
 | **Integration** | Real ArcPy runs over the small San Diego extent `(-117.35, 32.55, -116.90, 33.15)` | Marked `@pytest.mark.arcgis` and skipped automatically without arcpy, Spatial Analyst or network access. Covers DEM download → mosaic → slope, and a full pipeline run on tiny fixture rasters |
 | **Acceptance** | ArcGIS Pro UI | Toolbox opens, the dialog shows the parameter groups, validation messages appear, and an end-to-end run adds ranked candidate sites to the map |
 
@@ -388,7 +452,7 @@ Each phase is developed test-first and ends with all tests passing and a commit.
 
 | Phase | Scope | Done when |
 |---|---|---|
-| **0. Housekeeping** | Commit the current `DEMDataSource`. Create the `solar_suitability/` package and move `DataSource` into it. Restore the `usgs.py` logic and move fixtures. Shared `conftest.py`. Remove `src/` and `_old/`. Add `downloads/` and `logs/` to `.gitignore` | Existing tests pass from the new layout |
+| **0. Housekeeping** | Commit the current `DEMDataSource`. Create the `solar_suitability/` package with its `core`, `acquisition`, `analysis` and `backends/arcgis` layers, plus the `GeoBackend` and `Reporter` protocols and `FakeBackend`. Move `DataSource` into it. Restore the `usgs.py` logic and move fixtures. Shared `conftest.py`. Remove `src/` and `_old/`. Add `downloads/` and `logs/` to `.gitignore` | Existing tests pass from the new layout |
 | **1. Toolbox interface** | New parameter set (section 3), validation, name-based lookup, licence check, tool rename, `StudyArea` (layer and map extent), `ToolParameters` | Unit tests for every validation rule; the toolbox opens in Pro |
 | **2. DEM end to end** | TNM query with paging, tile selection, cached download, mosaic, project, clip, slope, aspect | Integration test produces a clipped Albers slope raster for San Diego |
 | **3. Remaining sources** | `FeatureServiceDataSource`; transmission, PAD-US, NWI, NREL GHI; user-layer fallback for every source | Each source prepares projected, clipped data for San Diego |
