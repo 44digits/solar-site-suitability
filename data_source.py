@@ -83,3 +83,22 @@ class DataSource:
             clip_polygon,
             output_name,
         )[0]
+
+
+class DEMDataSource(DataSource):
+    """Digital elevation model data source."""
+
+    def fetch(self) -> bool:
+        """Fetch the digital elevation model dataset."""
+        raise NotImplementedError("DEM data acquisition is not implemented.")
+
+
+
+
+# new functions
+#   get urls from endpoing
+#   download data
+#   create mosaic
+#   add connection params to start of file
+#   create download directory?
+#   

@@ -1,0 +1,23 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "San Diego Bounding Box"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-117.35, 32.55],
+            [-116.90, 32.55],
+            [-116.90, 33.15],
+            [-117.35, 33.15],
+            [-117.35, 32.55]
+          ]
+        ]
+      }
+    }
+  ]
+}
