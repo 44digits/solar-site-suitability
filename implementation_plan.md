@@ -246,14 +246,33 @@ Changes from the current class:
 
 | Source | Class | Acquisition |
 |---|---|---|
-| NREL GHI | `IrradianceDataSource` | Download the NREL annual-average GHI GIS dataset (zipped) once, cache and extract it, then `ProjectRaster` (bilinear, resampled to `cell_size`) and clip |
-| HIFLD transmission lines | `TransmissionDataSource(FeatureServiceDataSource)` | Extent query against the ArcGIS REST feature layer |
-| PAD-US | `ProtectedLandsDataSource(FeatureServiceDataSource)` | Extent query; filter to GAP status 1–2 (and 3, optionally) |
-| NWI wetlands | `WetlandsDataSource(FeatureServiceDataSource)` | Extent query against the USFWS Wetlands service |
+| Solar irradiance (GHI) | `IrradianceDataSource(FeatureServiceDataSource)` | Extent query of NREL PSM v3 annual-average GHI polygons (4 km cells, field `ghi_mean`), then `PolygonToRaster` on `ghi_mean` at the 4 km native size, `ProjectRaster` (bilinear) to `cell_size`, and clip |
+| Transmission lines | `TransmissionDataSource(FeatureServiceDataSource)` | Extent query of HIFLD transmission lines (field `VOLTAGE`, plus optional minimum-voltage filter) |
+| PAD-US | `ProtectedLandsDataSource(FeatureServiceDataSource)` | Extent query of the PAD-US 4.1 Fee layer with `where="GAP_Sts IN ('1','2')"` (optionally `'3'`) |
+| NWI wetlands | `WetlandsDataSource(FeatureServiceDataSource)` | Extent query of the USFWS Wetlands layer (optionally excluding `WETLAND_TYPE` values such as `Riverine`) |
 
-`FeatureServiceDataSource` sends the WGS84 envelope as `geometry` with `geometryType=esriGeometryEnvelope`, `inSR=4326` and `spatialRel=esriSpatialRelIntersects`. It pages with `resultOffset`/`resultRecordCount` and writes the features with `arcpy.conversion.JSONToFeatures`. For simpler cases it can call `arcpy.conversion.ExportFeatures(service_url, out)` with `arcpy.env.extent` set.
+`FeatureServiceDataSource` sends the WGS84 envelope as `geometry` with `geometryType=esriGeometryEnvelope`, `inSR=4326` and `spatialRel=esriSpatialRelIntersects`. It pages with `resultOffset`/`resultRecordCount` when the layer's `advancedQueryCapabilities.supportsPagination` is true. Otherwise it fetches `returnIdsOnly` and then requests features in `maxRecordCount`-sized `objectIds` batches. Features are written with `arcpy.conversion.JSONToFeatures`.
 
-> **Risk:** the NREL, HIFLD, PAD-US and NWI endpoints have moved before (HIFLD Open hosting changed in 2025). URLs live only in `config.py` and must be verified at implementation time. For every criterion, the user can supply a layer from the map instead of downloading.
+### 5.4 Verified endpoints (tested 2026-12-14, San Diego bbox `-117.35, 32.55, -116.90, 33.15`)
+
+| Input | Endpoint (goes in `config.py`) | Result |
+|---|---|---|
+| **DEM** | `https://tnmaccess.nationalmap.gov/api/v1/products` with `datasets=National Elevation Dataset (NED) 1/3 arc-second`, `prodFormats=GeoTIFF` | ✅ 18 products across 2 tiles (`n33w117`, `n33w118`) and later editions of the same tiles. Newest edition is 2026-09-15. Tiles are GeoTIFFs on `prd-tnm.s3.amazonaws.com`, about 60–480 MB each; a test HEAD request to one returned 200 |
+| DEM (fallback) | `https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer` | ✅ Live. Usable with `arcpy.management.MakeImageServerLayer` + `CopyRaster` if tile downloads fail |
+| **Solar irradiance** | `https://services.arcgis.com/cJ9YHowT8TU7DUyn/ArcGIS/rest/services/SolarRenewableResource/FeatureServer/0` | ✅ 148 polygons. `ghi_mean` is the annual average daily GHI in kWh/m²/day (for example 5.45). NREL PSM v3, 1998–2019, 0.038° cells. Last edited 2022-01-30; hosted on ArcGIS Online by a third party, not by NREL itself |
+| **Transmission lines** | `https://arcgis.netl.doe.gov/server/rest/services/Hosted/Energy_Transition_Atlas_493d6/FeatureServer/18` (DOE NETL copy of HIFLD) | ✅ 167 lines, last edited 2026-04-18; same schema as HIFLD (`VOLTAGE`, `VOLT_CLASS`, `OWNER`, `SUB_1`, `SUB_2`) |
+| Transmission (fallback) | `https://services1.arcgis.com/Hp6G80Pky0om7QvQ/arcgis/rest/services/Electric_Power_Transmission_Lines/FeatureServer/0` (original HIFLD Open) | ⚠️ Still answers, but last edited 2023-09-05 and returns only 39 lines for the same area, so it is incomplete or stale |
+| **Protected lands** | `https://edits.nationalmap.gov/arcgis/rest/services/PAD-US/PAD_US_4_1/MapServer/0` (USGS, `PADUS4_1Fee`) | ✅ 1,277 polygons; has `GAP_Sts`, `Own_Type`, `Mang_Name`, `Des_Tp`, `Pub_Access`. Only the Fee layer is published; easements are not included |
+| **Wetlands** | `https://fwspublicservices.wim.usgs.gov/wetlandsmapservice/rest/services/Wetlands/MapServer/0` (USFWS NWI) | ✅ 14,774 polygons; fields `ATTRIBUTE`, `WETLAND_TYPE`, `ACRES`. `maxRecordCount` is 500, so this area needs about 30 requests |
+
+Rejected candidates:
+- `www.nrel.gov/gis/...` no longer resolves. NREL was renamed the National Laboratory of the Rockies (NLR) in December 2025, and the old GIS download pages, including `nsrdbv3_ghi.zip`, return 404 at `www.nlr.gov`.
+- Virginia DEQ's GHI image service covers Virginia only.
+- NRCan's North America GHI layer offers only 0.5 kWh classes.
+- The EIA Energy Atlas URL tried returned "Invalid URL".
+- The ArcGIS Online "USGS_ProtectedAreas" layer was not found.
+
+> **Risk:** the irradiance and transmission sources are copies hosted by third parties (an ArcGIS Online organization and DOE NETL), not the original publishers, so they can move or go stale without notice. Every URL lives only in `config.py`, an integration test checks each one, and for every criterion the user can supply a layer from the map instead. A longer-term irradiance option is the NLR NSRDB API (`developer.nlr.gov`), which needs a free API key and returns point time series rather than a raster.
 
 ---
 
@@ -383,7 +402,7 @@ Each phase is developed test-first and ends with all tests passing and a commit.
 
 | Item | Notes |
 |---|---|
-| Dataset endpoints and licensing | Verify current URLs and terms for NREL GHI, HIFLD transmission, PAD-US and NWI before phase 3 |
+| Dataset endpoints and licensing | Endpoints verified 2026-12-14 (section 5.4). Still to confirm: terms of use for the third-party irradiance and transmission copies; whether the 2022 GHI copy is recent enough |
 | Scoring defaults | Proposed: weights 30/40/30, max slope 5 %, 100 ft setback, 10 mi grid decay, score ≥ 8, ≥ 100 acres. To be tuned after the first full runs |
 | PAD-US GAP statuses | Decide whether GAP 3 lands (multiple use) are excluded |
 | Parcel data | County-specific and user-supplied; source field names are configurable |
